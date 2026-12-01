@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Static Verification Script for VOLUME Firmware Synchronization (Round 3).
-Ensures all 12 projects use the common core, have BLYNK_FIRMWARE_VERSION 261001.2,
+Ensures all 12 projects use the common core, have BLYNK_FIRMWARE_VERSION 261201.1,
 match the hardware/pin matrix, verify range-based private OTA flow,
 verify single PIN_TERMINAL definition, strict EEPROM read safety,
 and contain no secret leaks or leftover __CODEX_SET_ placeholders.
@@ -17,7 +17,7 @@ WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 SHARED_CORE_REL = "../../shared/volume_reader_core.h"
 SHARED_CORE_PATH = WORKSPACE_DIR / "shared" / "volume_reader_core.h"
 CLEAN_OTA_PATH = WORKSPACE_DIR / "shared" / "CleanRangeOta.h"
-EXPECTED_FIRMWARE_VERSION = "261001.2"
+EXPECTED_FIRMWARE_VERSION = "261201.1"
 OTA_WORKER_BASE = "https://tram-cc-private-ota.dieu-hanh-cap-nuoc.workers.dev"
 
 OTA_STATION_IDS = {
@@ -256,19 +256,23 @@ def run_checks() -> bool:
             "RANGE_RETRIES = 3",
             "HTTP_CODE_PARTIAL_CONTENT",
             "Content-Range",
+            "http.getSize() != responseEnd - responseStart + 1",
             "x-MD5",
             "x-firmware-version",
             "Update.setMD5",
             "Update.isFinished",
             "TOTAL_TIMEOUT_MS",
             "MIN_HEAP_DURING_WRITE",
+            "yield();",
         ]
         missing = [marker for marker in required_range_markers if marker not in range_ota]
+        if "Update.end(false)" in range_ota:
+            missing.append("FORBIDDEN Update.end(false) still present")
         if missing:
             errors.append("MISSING range OTA markers: " + ", ".join(missing))
         else:
             passed_checks += 1
-            print("[PASS] CleanRangeOta: 4 KB ranges, retries, version/MD5, heap and timeout gates verified")
+            print("[PASS] CleanRangeOta: 4 KB ranges, strict Content-Range/size, retries, version/MD5, heap, timeout, watchdog yield, safe-abort verified")
 
     # Check i2c report fields
     i2c_markers = [

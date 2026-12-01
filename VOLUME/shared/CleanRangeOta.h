@@ -192,7 +192,10 @@ inline bool download(const char *firmwareUrl, const char *currentVersion) {
     const String contentRange = http.header("Content-Range");
     if (sscanf(contentRange.c_str(), "bytes %d-%d/%d", &responseStart,
                &responseEnd, &responseTotal) != 3 || responseStart != written ||
-        responseEnd < responseStart || responseTotal <= 0) {
+        responseEnd < responseStart || responseTotal <= 0 ||
+        responseEnd >= responseTotal ||
+        static_cast<uint32_t>(responseEnd) > rangeEnd ||
+        http.getSize() != responseEnd - responseStart + 1) {
       Serial.printf("OTA Content-Range invalid: %s\n", contentRange.c_str());
       failure = ERROR_RANGE;
       break;
@@ -250,6 +253,10 @@ inline bool download(const char *firmwareUrl, const char *currentVersion) {
     WiFiClient *stream = http.getStreamPtr();
     while (receivedInRange < expected) {
       ESP.wdtFeed();
+      if (static_cast<unsigned long>(millis() - startedAt) >= TOTAL_TIMEOUT_MS) {
+        failure = ERROR_TOTAL_TIMEOUT;
+        break;
+      }
       const int available = stream->available();
       if (available > 0) {
         size_t wanted = min(static_cast<size_t>(available), sizeof(writeBuffer));
@@ -272,6 +279,7 @@ inline bool download(const char *firmwareUrl, const char *currentVersion) {
             break;
           }
           progress(static_cast<size_t>(written), static_cast<size_t>(total));
+          yield(); // Service the external watchdog even with a full RX buffer.
           continue;
         }
       }
@@ -283,7 +291,8 @@ inline bool download(const char *firmwareUrl, const char *currentVersion) {
       delay(1);
     }
 
-    if (failure == ERROR_WRITE || failure == ERROR_LOW_HEAP_DURING) break;
+    if (failure == ERROR_WRITE || failure == ERROR_LOW_HEAP_DURING ||
+        failure == ERROR_TOTAL_TIMEOUT) break;
     if (receivedInRange == expected) {
       retries = 0;
       failure = 0;
@@ -299,7 +308,8 @@ inline bool download(const char *firmwareUrl, const char *currentVersion) {
 
   http.end();
   if (failure != 0) {
-    if (updateBegun) Update.end(false);
+    // end(false) can COMMIT a fully received image. On every failure leave
+    // Update unfinalized; run() reboots into the current firmware instead.
     writeState(FAILED, failure);
     return false;
   }

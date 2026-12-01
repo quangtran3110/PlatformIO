@@ -2,7 +2,7 @@
 #define BLYNK_TEMPLATE_NAME "VOLUME"
 #define BLYNK_AUTH_TOKEN "PWYW_mopMTAAnpmZOeGH3h4D4QOzZi9X"
 
-#define BLYNK_FIRMWARE_VERSION "261001.2"
+#define BLYNK_FIRMWARE_VERSION "261201.1"
 #define BLYNK_PRINT Serial
 #define APP_DEBUG
 
@@ -18,10 +18,8 @@
 #include <UrlEncode.h>
 #include <Wire.h>
 
-// const char *ssid = "Cap Nuoc";
-// const char *password = "0919126757";
-const char *ssid = "net";
-const char *password = "Password";
+const char *ssid = "Cap Nuoc";
+const char *password = "0919126757";
 
 const char *MAIN_TOKEN = "8rYwP5-2nYyA6G1txMqXMamUNITRd-k9";
 #include "ota_private.h"

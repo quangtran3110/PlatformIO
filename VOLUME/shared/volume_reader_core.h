@@ -9,6 +9,7 @@
 #include <I2C_eeprom.h>
 #include <RTClib.h>
 #include <SPI.h>
+#include <StreamString.h>
 #include <TimeLib.h>
 #include <WiFiClientSecure.h>
 #include <UrlEncode.h>
@@ -114,10 +115,10 @@ volatile bool pulseEdgeTracking = false;
 volatile bool pulseInactivePending = false;
 
 bool storageReady = false;
+bool stateLoaded = false;
 bool rtcPresent = false;
 bool rtcTrusted = false;
 bool keyI2cScan = false;
-bool clockRollbackReported = false;
 bool queueFullReported = false;
 
 int16_t currentStateSlot = -1;
@@ -127,7 +128,6 @@ uint32_t nextLiveUploadMs = 5000UL;
 uint32_t lastLiveSentPulse = UINT32_MAX;
 uint32_t nextDailyUploadMs = 5000UL;
 uint32_t dailyRetryMs = DAILY_RETRY_MIN_MS;
-uint32_t lastRtcSyncDayKey = 0;
 
 String terminalText;
 String lastOtaStatus = "none";
@@ -275,8 +275,41 @@ uint32_t makeDayKey(const DateTime &localTime) {
          static_cast<uint32_t>(localTime.month()) * 100UL + localTime.day();
 }
 
+// Read one checked RTC snapshot. RTClib::now() does not report I2C read errors.
+bool readRtcTime(DateTime &value) {
+  Wire.beginTransmission(0x68);
+  Wire.write(static_cast<uint8_t>(0));
+  if (Wire.endTransmission(false) != 0 ||
+      Wire.requestFrom(static_cast<uint8_t>(0x68), static_cast<uint8_t>(7)) != 7) {
+    return false;
+  }
+  uint8_t raw[7];
+  for (uint8_t i = 0; i < 7; i++) {
+    raw[i] = Wire.read();
+    uint8_t bcd = raw[i];
+    if (i == 2) bcd &= (raw[i] & 0x40) ? 0x1F : 0x3F;
+    if ((bcd & 0x0F) > 9 || (bcd >> 4) > 9) {
+      return false;
+    }
+  }
+  // RTClib writes weekday 0 for DS1307; rollover uses the calendar date.
+  if ((raw[0] & 0x80) || (raw[1] & 0x80) || (raw[2] & 0x80) ||
+      raw[3] > 7 || (raw[4] & 0xC0) || (raw[5] & 0xE0)) return false;
+  auto decimal = [](uint8_t bcd) -> uint8_t { return (bcd >> 4) * 10 + (bcd & 15); };
+  uint8_t hour = (raw[2] & 0x40)
+                     ? decimal(raw[2] & 0x1F) % 12 + ((raw[2] & 0x20) ? 12 : 0)
+                     : decimal(raw[2] & 0x3F);
+  if ((raw[2] & 0x40) && (decimal(raw[2] & 0x1F) < 1 || decimal(raw[2] & 0x1F) > 12)) return false;
+  uint8_t month = decimal(raw[5] & 0x1F);
+  uint8_t day = decimal(raw[4] & 0x3F);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23) return false;
+  value = DateTime(2000 + decimal(raw[6]), month, day, hour,
+                   decimal(raw[1] & 0x7F), decimal(raw[0] & 0x7F));
+  return value.isValid() && isValidUnix(value.unixtime());
+}
+
 uint32_t currentLocalDayKey() {
-  return makeDayKey(rtcModule.now());
+  return makeDayKey(DateTime(static_cast<uint32_t>(now())));
 }
 
 uint32_t closeTimestampUtc(uint32_t dayKey) {
@@ -289,6 +322,7 @@ uint32_t closeTimestampUtc(uint32_t dayKey) {
   }
 
   DateTime localEnd(yearValue, monthValue, dayValue, 23, 59, 59);
+  if (!localEnd.isValid()) return 0;
   uint32_t localEpoch = localEnd.unixtime();
   if (localEpoch <= static_cast<uint32_t>(LOCAL_UTC_OFFSET_SECONDS)) {
     return 0;
@@ -437,19 +471,18 @@ bool loadState() {
     state.schemaVersion = STATE_SCHEMA_VERSION;
     state.nextSequence = 1;
     currentStateSlot = -1;
-    noInterrupts();
-    pulseCount = 0;
-    interrupts();
     lastPersistedPulse = 0;
-    return persistState();
+    stateLoaded = true;
+    return true;
   }
 
   state = newest;
   currentStateSlot = newestSlot;
   noInterrupts();
-  pulseCount = state.activePulse;
+  pulseCount += state.activePulse; // Keep pulses counted while EEPROM was unavailable.
   interrupts();
   lastPersistedPulse = state.activePulse;
+  stateLoaded = true;
   return true;
 }
 
@@ -500,12 +533,13 @@ bool initializeStorage() {
   }
 
   storageReady = true;
-  if (!loadState()) {
+  if (!stateLoaded && !loadState()) {
     storageReady = false;
     Serial.println(F("EEPROM: khoi tao trang thai that bai"));
     return false;
   }
   validateQueuedRecords();
+  if (storageReady && !persistState()) storageReady = false;
   if (storageReady) {
     Serial.printf("EEPROM: 0x%02X san sang, pending=%u, pulse=%lu\n",
                   EEPROM_I2C_ADDRESS, state.queueCount,
@@ -543,7 +577,10 @@ int apiPostJson(const String &url, const String &body, String &response) {
   http.addHeader(F("Content-Type"), F("application/json"));
   int statusCode = http.POST(body);
   if (statusCode > 0) {
-    response = http.getString();
+    StreamString payload;
+    int bytesRead = http.writeToStream(&payload);
+    if (bytesRead < 0) statusCode = bytesRead;
+    else response = payload;
   }
   http.end();
   return statusCode;
@@ -601,7 +638,7 @@ bool uploadQueuedDailyRecords() {
   String response;
   int statusCode = apiPostJson(url, body, response);
   response.trim();
-  if (statusCode == HTTP_CODE_OK && response == "OK") {
+  if (statusCode == HTTP_CODE_OK && (response.length() == 0 || response == "OK")) {
     Serial.printf("%s: da gui %u ban ghi timestamped\n", PIN_DAILY, state.queueCount);
     return true;
   }
@@ -684,77 +721,50 @@ bool enqueueClosedDay(uint32_t newDayKey) {
 }
 
 void serviceClockAndRollover() {
-  if (!rtcPresent || !rtcTrusted) {
-    return;
-  }
+  if (!storageReady || timeStatus() == timeNotSet) return;
 
-  uint32_t rtcUnix = rtcModule.now().unixtime();
-  if (!isValidUnix(rtcUnix)) {
-    rtcTrusted = false;
-    state.flags &= ~STATE_FLAG_RTC_TRUSTED;
-    persistState();
-    Serial.println(F("RTC: thoi gian khong hop le"));
-    return;
-  }
+  // TimeLib keeps running between cloud syncs, even if the RTC briefly fails.
+  uint32_t localUnix = static_cast<uint32_t>(now());
+  if (!isValidUnix(localUnix)) return;
+  uint32_t todayKey = makeDayKey(DateTime(localUnix));
+  if (state.activeDayKey == todayKey) return;
 
-  uint32_t todayKey = currentLocalDayKey();
-  if (state.activeDayKey == 0) {
-    state.activeDayKey = todayKey;
-    persistState();
-    Serial.printf("RTC: bat dau ngay %lu\n", static_cast<unsigned long>(todayKey));
-    return;
-  }
-
-  if (todayKey > state.activeDayKey) {
-    clockRollbackReported = false;
+  uint32_t previousEnd = closeTimestampUtc(state.activeDayKey);
+  uint32_t todayEnd = closeTimestampUtc(todayKey);
+  if (previousEnd != 0 && todayEnd > previousEnd &&
+      todayEnd - previousEnd == 86400UL) {
     enqueueClosedDay(todayKey);
-  } else if (todayKey < state.activeDayKey && !clockRollbackReported) {
-    clockRollbackReported = true;
-    Serial.printf("RTC: tu choi lui ngay tu %lu ve %lu\n",
-                  static_cast<unsigned long>(state.activeDayKey),
-                  static_cast<unsigned long>(todayKey));
+  } else {
+    // Carry the existing total into today; close it only when today ends.
+    PersistedState before = state;
+    state.activeDayKey = todayKey;
+    if (!persistState()) state = before;
   }
 }
 
 void applyCloudTime(uint32_t cloudUnix) {
-  if (!isValidUnix(cloudUnix)) {
-    Serial.printf("RTC: bo qua cloud time %lu\n", static_cast<unsigned long>(cloudUnix));
-    return;
-  }
+  if (!isValidUnix(cloudUnix)) return;
 
-  setTime(cloudUnix);
-  if (!rtcPresent) {
-#if defined(USE_RTC_DS1307)
-    Serial.println(F("RTC: DS1307 khong san sang"));
-#elif defined(USE_RTC_DS3231)
-    Serial.println(F("RTC: DS3231 khong san sang"));
-#endif
-    return;
-  }
-
-  rtcModule.adjust(DateTime(cloudUnix));
-  lastRtcSyncDayKey = makeDayKey(DateTime(cloudUnix));
-  rtcTrusted = true;
-  state.flags |= STATE_FLAG_RTC_TRUSTED;
+  setTime(cloudUnix); // Blynk supplies local time; do not add UTC+7 again.
+  if (!rtcPresent) rtcPresent = rtcModule.begin();
+  if (rtcPresent) rtcModule.adjust(DateTime(cloudUnix));
+  DateTime checked;
+  rtcTrusted = rtcPresent && readRtcTime(checked) &&
+               checked.unixtime() >= cloudUnix && checked.unixtime() - cloudUnix <= 2;
+  uint16_t beforeFlags = state.flags;
+  if (rtcTrusted) state.flags |= STATE_FLAG_RTC_TRUSTED;
+  else state.flags &= ~STATE_FLAG_RTC_TRUSTED;
   state.lastRtcUnix = cloudUnix;
-  persistState();
-  Serial.printf("RTC: dong bo gio dia phuong %lu\n", static_cast<unsigned long>(cloudUnix));
+  if (state.flags != beforeFlags) persistState();
   serviceClockAndRollover();
 }
 
-void serviceDailyClockSync() {
-  if (!rtcPresent || !rtcTrusted || !Blynk.connected()) {
-    return;
+void serviceRecovery() {
+  if (!storageReady) initializeStorage();
+  // Retry every minute until time is set; thereafter sync once an hour.
+  if (Blynk.connected() && (timeStatus() == timeNotSet || minute() == 0)) {
+    Blynk.sendInternal("rtc", "sync");
   }
-
-  DateTime localNow = rtcModule.now();
-  uint32_t todayKey = makeDayKey(localNow);
-  if (localNow.hour() != 12 || todayKey == lastRtcSyncDayKey) {
-    return;
-  }
-
-  lastRtcSyncDayKey = todayKey;
-  Blynk.sendInternal("rtc", "sync");
 }
 
 void servicePulsePersistence() {
@@ -819,6 +829,11 @@ void serviceDailyUpload() {
   state.queueHead = (state.queueHead + sentCount) % DAILY_QUEUE_CAPACITY;
   state.queueCount = 0;
   queueFullReported = false;
+  // A full queue blocked rollover: keep the accumulated total as today's value.
+  if (sentCount == DAILY_QUEUE_CAPACITY && timeStatus() != timeNotSet) {
+    uint32_t todayKey = currentLocalDayKey();
+    if (todayKey > state.activeDayKey) state.activeDayKey = todayKey;
+  }
 
   if (!persistState()) {
     state = beforeAck;
@@ -975,15 +990,23 @@ BLYNK_WRITE(V0) {
     printTerminalDevice();
     apiClient.stop();
   } else if (command == "rst_vl") {
+    if (!storageReady || timeStatus() == timeNotSet) return;
+    PersistedState before = state;
     noInterrupts();
+    uint32_t clearedPulse = pulseCount;
     pulseCount = 0;
     interrupts();
-    if (rtcTrusted) {
-      state.activeDayKey = currentLocalDayKey();
+    state.activeDayKey = currentLocalDayKey();
+    if (!persistState()) {
+      state = before;
+      noInterrupts();
+      pulseCount += clearedPulse;
+      interrupts();
+      terminalText = "EEPROM error; giu nguyen Volume hien tai";
+    } else {
+      lastLiveSentPulse = UINT32_MAX;
+      terminalText = "Da reset Volume hien tai; giu nguyen du lieu ngay dang cho gui";
     }
-    persistState();
-    lastLiveSentPulse = UINT32_MAX;
-    terminalText = "Da reset Volume hien tai; giu nguyen du lieu ngay dang cho gui";
     printTerminalDevice();
   } else if (command == "i2c") {
     keyI2cScan = true;
@@ -1032,9 +1055,11 @@ void setup() {
 
   initializeStorage();
 
+  DateTime bootTime;
   if (rtcPresent && !rtcStopped && (state.flags & STATE_FLAG_RTC_TRUSTED) != 0 &&
-      isValidUnix(rtcModule.now().unixtime())) {
+      readRtcTime(bootTime)) {
     rtcTrusted = true;
+    setTime(bootTime.unixtime());
 #if defined(USE_RTC_DS1307)
     Serial.println(F("RTC: dung thoi gian DS1307 da dong bo"));
 #elif defined(USE_RTC_DS3231)
@@ -1058,7 +1083,7 @@ void setup() {
   timer.setInterval(5000L, serviceLiveUpload);
   timer.setInterval(5000L, serviceDailyUpload);
   timer.setInterval(60000L, connectionStatus);
-  timer.setInterval(60000L, serviceDailyClockSync);
+  timer.setInterval(60000L, serviceRecovery);
   timer.setInterval(1000L, scanI2cOnce);
 }
 
